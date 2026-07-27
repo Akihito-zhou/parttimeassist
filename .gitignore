@@ -9,3 +9,12 @@ __pycache__/
 .vscode/
 work_manager.db
 test_*.db
+build/
+dist/
+release/
+*.spec
+.DS_Store
+.venv-macos/
+build-macos/
+dist-macos/
+*.dmg

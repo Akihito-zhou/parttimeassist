@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
+import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -9,8 +12,39 @@ from flask import Flask, current_app, g, jsonify, render_template, request
 
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_DB_PATH = BASE_DIR / "work_manager.db"
-TAX_LIMIT = 1_000_000
+RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+LEGACY_DB_PATH = BASE_DIR / "work_manager.db"
+APP_DATA_FOLDER = "WorkAssistant"
+RESIDENT_TAX_LIMIT_2026 = 1_190_000
+SOCIAL_INSURANCE_DEPENDENT_LIMIT = 1_300_000
+YOUNG_DEPENDENT_LIMIT = 1_500_000
+WORKING_STUDENT_LIMIT_2026 = 1_630_000
+INCOME_TAX_LIMIT_2026 = 1_780_000
+
+
+def get_user_data_dir() -> Path:
+    """Return a private, persistent data directory for the current OS user."""
+    override = os.environ.get("WORK_ASSISTANT_DATA_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        base_dir = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+    elif sys.platform == "darwin":
+        base_dir = Path.home() / "Library" / "Application Support"
+    else:
+        xdg_data_home = os.environ.get("XDG_DATA_HOME")
+        base_dir = Path(xdg_data_home) if xdg_data_home else Path.home() / ".local" / "share"
+
+    return base_dir / APP_DATA_FOLDER
+
+
+def get_default_database_path() -> Path:
+    return get_user_data_dir() / "work_manager.db"
+
+
+DEFAULT_DB_PATH = get_default_database_path()
 
 
 def round2(value: float | int) -> float:
@@ -24,6 +58,7 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
 
 
 def ensure_database(db_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = connect_db(db_path)
     conn.execute(
         """
@@ -114,8 +149,26 @@ def ensure_database(db_path: Path) -> None:
 
 
 def create_app(database_path: Path | None = None) -> Flask:
-    app = Flask(__name__, template_folder="templates", static_folder="static")
-    app.config["DATABASE"] = str(database_path or DEFAULT_DB_PATH)
+    resolved_db_path = Path(database_path) if database_path is not None else DEFAULT_DB_PATH
+
+    # Preserve data from the old source-folder layout for the project owner.
+    # Frozen builds never contain the legacy database, so recipients start empty.
+    if (
+        database_path is None
+        and not getattr(sys, "frozen", False)
+        and not resolved_db_path.exists()
+        and LEGACY_DB_PATH.exists()
+        and LEGACY_DB_PATH.resolve() != resolved_db_path.resolve()
+    ):
+        resolved_db_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(LEGACY_DB_PATH, resolved_db_path)
+
+    app = Flask(
+        __name__,
+        template_folder=str(RESOURCE_DIR / "templates"),
+        static_folder=str(RESOURCE_DIR / "static"),
+    )
+    app.config["DATABASE"] = str(resolved_db_path)
 
     ensure_database(Path(app.config["DATABASE"]))
 
@@ -254,14 +307,25 @@ def get_default_template(shifts: list[dict[str, Any]]) -> dict[str, Any]:
 
 def build_summary(shifts: list[dict[str, Any]]) -> dict[str, Any]:
     total_earned = round2(sum(float(shift["earnings"]) for shift in shifts))
-    remaining = float(TAX_LIMIT) - total_earned
+
+    limits = {
+        "resident_tax": RESIDENT_TAX_LIMIT_2026,
+        "social_insurance_dependent": SOCIAL_INSURANCE_DEPENDENT_LIMIT,
+        "young_dependent": YOUNG_DEPENDENT_LIMIT,
+        "working_student": WORKING_STUDENT_LIMIT_2026,
+        "income_tax": INCOME_TAX_LIMIT_2026,
+    }
     today = date.today()
     days_left = max(1, (date(today.year, 12, 31) - today).days + 1)
-    daily_target = remaining / days_left if remaining > 0 else 0.0
+    remaining = {name: round2(limit - total_earned) for name, limit in limits.items()}
+    daily_target_resident_tax = max(0.0, remaining["resident_tax"] / days_left)
+
     return {
         "total_earned": total_earned,
-        "remaining": round2(remaining),
-        "daily_target": round2(daily_target),
+        "rules_year": 2026,
+        "limits": limits,
+        "remaining": remaining,
+        "daily_target_resident_tax": round2(daily_target_resident_tax),
         "shift_count": len(shifts),
     }
 
@@ -275,33 +339,46 @@ def resolve_hourly_rate(start_dt: datetime, weekday_rate: float, weekend_rate: f
 
 
 def calculate_max_weekly_hours(
-    start_dt: datetime, new_hours: float, exclude_shift_id: int | None = None
-) -> tuple[float, tuple[date, date]]:
+    start_dt: datetime, new_hours: float, is_new_vacation: bool, exclude_shift_id: int | None = None
+) -> tuple[float, tuple[date, date], float, tuple[date, date]]:
     db = get_db()
     params: list[Any] = []
-    query = "SELECT id, start_dt, hours, is_vacation FROM shifts WHERE is_vacation = 0"
+    query = "SELECT id, start_dt, hours, is_vacation FROM shifts"
     if exclude_shift_id is not None:
-        query += " AND id != ?"
+        query += " WHERE id != ?"
         params.append(exclude_shift_id)
 
     rows = db.execute(query, params).fetchall()
     new_date = start_dt.date()
-    max_total = new_hours
-    max_window = (new_date, new_date)
+
+    max_total = 0.0
+    max_non_vacation = 0.0
+    max_window_total = (new_date, new_date)
+    max_window_non_vac = (new_date, new_date)
 
     for days_back in range(7):
         window_start = new_date - timedelta(days=days_back)
         window_end = window_start + timedelta(days=6)
+
         total = new_hours
+        non_vacation_total = 0.0 if is_new_vacation else new_hours
+
         for row in rows:
             shift_date = datetime.fromisoformat(row["start_dt"]).date()
             if window_start <= shift_date <= window_end:
                 total += float(row["hours"])
+                if not row["is_vacation"]:
+                    non_vacation_total += float(row["hours"])
+
         if total > max_total:
             max_total = total
-            max_window = (window_start, window_end)
+            max_window_total = (window_start, window_end)
 
-    return max_total, max_window
+        if non_vacation_total > max_non_vacation:
+            max_non_vacation = non_vacation_total
+            max_window_non_vac = (window_start, window_end)
+
+    return max_total, max_window_total, max_non_vacation, max_window_non_vac
 
 
 def calculate_daily_hours(
@@ -355,15 +432,19 @@ def normalize_shift_payload(
             f"{start_dt:%m/%d} 当天累计工时会达到 {daily_total:.1f} 小时，超过单日 8 小时限制。"
         )
 
-    if not is_vacation:
-        weekly_total, (window_start, window_end) = calculate_max_weekly_hours(
-            start_dt, hours, exclude_shift_id=exclude_shift_id
+    weekly_total, window_total, weekly_non_vac, window_non_vac = calculate_max_weekly_hours(
+        start_dt, hours, is_vacation, exclude_shift_id=exclude_shift_id
+    )
+    if weekly_non_vac > 28:
+        raise ValueError(
+            f"{window_non_vac[0]:%m/%d} 到 {window_non_vac[1]:%m/%d} 的任意连续 7 天内，非假期累计会达到 "
+            f"{weekly_non_vac:.1f} 小时，超过 28 小时限制。"
         )
-        if weekly_total > 28:
-            raise ValueError(
-                f"{window_start:%m/%d} 到 {window_end:%m/%d} 的任意连续 7 天会累计到 "
-                f"{weekly_total:.1f} 小时，超过 28 小时限制。"
-            )
+    if weekly_total > 40:
+        raise ValueError(
+            f"{window_total[0]:%m/%d} 到 {window_total[1]:%m/%d} 的任意连续 7 天总计会达到 "
+            f"{weekly_total:.1f} 小时，超过 40 小时限制。"
+        )
 
     return {
         "work_name": work_name,

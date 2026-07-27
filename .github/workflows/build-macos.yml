@@ -1,0 +1,66 @@
+name: Build macOS app
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-macos.yml"
+      - "app.py"
+      - "desktop_launcher.py"
+      - "requirements.txt"
+      - "build_macos.sh"
+      - "README-macOS.txt"
+      - "static/**"
+      - "templates/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            python_arch: arm64
+            label: Apple-Silicon
+          - runner: macos-15-intel
+            python_arch: x64
+            label: Intel
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.python_arch }}
+          cache: pip
+
+      - name: Build application and DMG
+        run: bash build_macos.sh "${{ matrix.label }}"
+
+      - name: Verify package contents
+        run: |
+          APP_PATH="dist-macos/${{ matrix.label }}/打工小助手.app"
+          DMG_PATH="dist-macos/${{ matrix.label }}/打工小助手-macOS-${{ matrix.label }}.dmg"
+          test -d "${APP_PATH}"
+          test -f "${DMG_PATH}"
+          test -z "$(find "${APP_PATH}" -type f -name '*.db' -print -quit)"
+          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: 打工小助手-macOS-${{ matrix.label }}
+          path: dist-macos/${{ matrix.label }}/打工小助手-macOS-${{ matrix.label }}.dmg
+          if-no-files-found: error
+          retention-days: 30

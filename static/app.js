@@ -1,4 +1,4 @@
-const SLOT_MINUTES = 30;
+const SLOT_MINUTES = 10;
 const SLOT_HEIGHT = 26;
 const START_HOUR = 0;
 const END_HOUR = 24;
@@ -581,7 +581,7 @@ async function refreshData({ keepTemplate = true } = {}) {
 function renderClipboardState() {
   const selectedShift = getSelectedShift();
   const copiedShift = state.clipboard && state.clipboard.type === "shift" ? state.clipboard : null;
-  const canPaste = Boolean(copiedShift && state.currentView === "week" && state.selectedSlot);
+  const canPaste = Boolean(copiedShift && (state.selectedSlot || state.currentView === "month"));
   const hasUndo = state.history.length > 0;
 
   if (!copiedShift) {
@@ -601,16 +601,17 @@ function renderClipboardState() {
     copiedShift.originalStartMinutes + copiedShift.durationMinutes
   );
   if (canPaste) {
-    elements.clipboardStatus.textContent = `已复制 ${copiedShift.work_name} ${copiedRange} · 目标 ${formatSlotTarget(
-      state.selectedSlot
-    )} · Ctrl+V 粘贴`;
+    if (state.selectedSlot) {
+      elements.clipboardStatus.textContent = `已复制 ${copiedShift.work_name} ${copiedRange} · 目标 ${formatSlotTarget(
+        state.selectedSlot
+      )} · Ctrl+V 粘贴`;
+    } else {
+      elements.clipboardStatus.textContent = `已复制 ${copiedShift.work_name} ${copiedRange} · Ctrl+V 粘贴到所选日期`;
+    }
     return;
   }
 
-  elements.clipboardStatus.textContent =
-    state.currentView === "week"
-      ? `已复制 ${copiedShift.work_name} ${copiedRange} · 点空白时间后 Ctrl+V`
-      : `已复制 ${copiedShift.work_name} ${copiedRange} · 切到周视图后选择落点`;
+  elements.clipboardStatus.textContent = `已复制 ${copiedShift.work_name} ${copiedRange} · 点空白时间后 Ctrl+V`;
 }
 
 function renderMetrics() {
@@ -622,26 +623,43 @@ function renderMetrics() {
   const weekHours = getWeekHours(state.selectedDate);
   const monthHours = getMonthHours(state.currentMonth);
   const monthEarnings = getMonthEarnings(state.currentMonth);
+  const earned = state.summary.total_earned;
+  const { limits, remaining } = state.summary;
+  const thresholdStatus = (key) =>
+    remaining[key] >= 0
+      ? `还差 ${formatCurrency(remaining[key])}`
+      : `已超 ${formatCurrency(Math.abs(remaining[key]))}`;
+
   const items = [
     {
       label: "年度总收入",
-      value: formatCurrency(state.summary.total_earned),
-      note: "累计",
+      value: formatCurrency(earned),
+      note: `${state.summary.rules_year} 年累计`,
     },
     {
-      label: "距离 100 万还剩",
-      value: formatCurrency(state.summary.remaining),
-      note: "免税目标",
+      label: `住民税所得割参考线 ${formatCurrency(limits.resident_tax)}`,
+      value: thresholdStatus("resident_tax"),
+      note: "工资收入且无其他所得；均等割依城市",
     },
     {
-      label: "建议日均",
-      value: formatCurrency(state.summary.daily_target),
+      label: `所得税参考线 ${formatCurrency(limits.income_tax)}`,
+      value: thresholdStatus("income_tax"),
+      note: "工资收入且无其他所得",
+    },
+    {
+      label: `勤劳学生扣除资格线 ${formatCurrency(limits.working_student)}`,
+      value: thresholdStatus("working_student"),
+      note: "工资收入；还需符合学校等资格",
+    },
+    {
+      label: `社保扶养一般线 ${formatCurrency(limits.social_insurance_dependent)}`,
+      value: thresholdStatus("social_insurance_dependent"),
+      note: `仅被扶养者；19–22岁亲属通常为 ${formatCurrency(limits.young_dependent)}`,
+    },
+    {
+      label: "住民税线日均余量",
+      value: formatCurrency(state.summary.daily_target_resident_tax),
       note: "从今天到年底",
-    },
-    {
-      label: "排班总数",
-      value: `${state.summary.shift_count} 条`,
-      note: "全部记录",
     },
     {
       label: "当前周工时",
@@ -657,6 +675,11 @@ function renderMetrics() {
       label: "当前月工资",
       value: formatCurrency(monthEarnings),
       note: formatMonthRange(state.currentMonth),
+    },
+    {
+      label: "排班总数",
+      value: `${state.summary.shift_count} 条`,
+      note: "全部记录",
     },
   ];
 
@@ -881,8 +904,9 @@ function renderWeekView() {
     <div class="time-axis-inner" style="height:${totalHeight}px">
       ${Array.from({ length: END_HOUR - START_HOUR }, (_, index) => {
         const hour = START_HOUR + index;
+        const slotsPerHour = 60 / SLOT_MINUTES;
         return `
-          <div class="time-label" style="top:${index * SLOT_HEIGHT * 2}px">
+          <div class="time-label" style="top:${index * SLOT_HEIGHT * slotsPerHour}px">
             ${pad(hour)}:00
           </div>
         `;
@@ -911,8 +935,9 @@ function renderWeekView() {
 
     const slotLayer = document.createElement("div");
     slotLayer.className = "week-slot-layer";
+    const slotsPerHour = 60 / SLOT_MINUTES;
     slotLayer.innerHTML = Array.from({ length: TOTAL_SLOTS }, (_, slotIndex) => {
-      const isHourStart = slotIndex % 2 === 0;
+      const isHourStart = slotIndex % slotsPerHour === 0;
       return `<div class="week-slot${isHourStart ? " hour-start" : ""}"></div>`;
     }).join("");
 
@@ -1116,19 +1141,28 @@ async function pasteClipboardToSelectedSlot() {
     showToast("剪贴板里没有可粘贴的排班。", "info");
     return;
   }
-  if (state.currentView !== "week" || !state.selectedSlot) {
-    showToast("先在周视图里点一个要粘贴的时间位置。", "info");
+
+  let targetDate;
+  let startMinutes;
+
+  if (state.selectedSlot) {
+    targetDate = state.selectedSlot.date;
+    startMinutes = state.selectedSlot.startMinutes;
+  } else if (state.currentView === "month") {
+    targetDate = state.selectedDate;
+    startMinutes = state.clipboard.originalStartMinutes;
+  } else {
+    showToast("先点一个要粘贴的时间位置。", "info");
     return;
   }
 
-  const startMinutes = state.selectedSlot.startMinutes;
   const endMinutes = startMinutes + state.clipboard.durationMinutes;
   if (endMinutes > END_MINUTES) {
     showToast("这个落点会让排班跨天，当前版本还不支持。", "error");
     return;
   }
 
-  const payload = createPayloadForRange(state.selectedSlot.date, startMinutes, endMinutes);
+  const payload = createPayloadForRange(targetDate, startMinutes, endMinutes);
   payload.work_name = state.clipboard.work_name;
   payload.break_minutes = state.clipboard.break_minutes;
   payload.weekday_rate = state.clipboard.weekday_rate;
